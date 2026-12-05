@@ -84,7 +84,9 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer upstream.Close()
 
 	errc := make(chan struct{}, 2)
-	go proxyWS(clientWS, upstream, errc)
+	// Client → OpenIM: bind sendID on uplink frames to the authenticated user.
+	go proxyWSBound(clientWS, upstream, claims.UserID, errc)
+	// OpenIM → client: transparent (push / kick / send ACK).
 	go proxyWS(upstream, clientWS, errc)
 	<-errc
 }
@@ -133,6 +135,39 @@ func proxyWS(src, dst *websocket.Conn, done chan struct{}) {
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
 				time.Now().Add(time.Second))
 			return
+		}
+		_ = dst.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if err := dst.WriteMessage(typ, data); err != nil {
+			return
+		}
+	}
+}
+
+// proxyWSBound copies client→upstream frames after forcing sendID to userID.
+func proxyWSBound(src, dst *websocket.Conn, userID string, done chan struct{}) {
+	defer func() { done <- struct{}{} }()
+	for {
+		typ, data, err := src.ReadMessage()
+		if err != nil {
+			_ = dst.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+				time.Now().Add(time.Second))
+			return
+		}
+		if typ == websocket.TextMessage || typ == websocket.BinaryMessage {
+			rewritten, err := rewriteClientWSUplink(data, userID)
+			if err != nil {
+				// Do not write an error frame back on src (clientWS): the
+				// downstream proxy goroutine also writes to that conn, and
+				// gorilla/websocket allows only one concurrent writer. Drop
+				// the bad uplink and tear down so the client reconnects.
+				log.Printf("ws uplink bind sendID=%s: %v", userID, err)
+				_ = dst.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid send frame"),
+					time.Now().Add(time.Second))
+				return
+			}
+			data = rewritten
 		}
 		_ = dst.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if err := dst.WriteMessage(typ, data); err != nil {
