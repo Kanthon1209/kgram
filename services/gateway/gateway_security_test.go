@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,6 +30,7 @@ type recordingOpenIM struct {
 	mu           sync.Mutex
 	calls        []recordedCall
 	wsHits       int
+	wsUplink     [][]byte
 	friendVerify bool
 	adminUser    string
 	friends      friendBook
@@ -57,6 +59,22 @@ func (f *recordingOpenIM) snapshot() []recordedCall {
 	out := make([]recordedCall, len(f.calls))
 	copy(out, f.calls)
 	return out
+}
+
+func (f *recordingOpenIM) uplinkSnapshot() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]byte, len(f.wsUplink))
+	for i := range f.wsUplink {
+		out[i] = append([]byte(nil), f.wsUplink[i]...)
+	}
+	return out
+}
+
+func (f *recordingOpenIM) wsHitCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.wsHits
 }
 
 func (f *recordingOpenIM) record(path, token string, body map[string]any) {
@@ -100,8 +118,17 @@ func (f *recordingOpenIM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer conn.Close()
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		_, _, _ = conn.ReadMessage()
-		return
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.wsUplink = append(f.wsUplink, append([]byte(nil), data...))
+			f.mu.Unlock()
+			// Echo a minimal ACK so client-side waits can complete in future tests.
+			_ = conn.WriteMessage(websocket.TextMessage, data)
+		}
 	}
 
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -706,5 +733,72 @@ func TestChatProxyAllowsClientConfigGetButBlocksSet(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
 		t.Fatal("user client_config/get must not be blocked")
+	}
+}
+
+func TestWSUplinkSendMsgForcesSendID(t *testing.T) {
+	gw, fake := newRecordingGateway(t)
+	h := http.Header{}
+	h.Set("Authorization", "Bearer user-alice")
+	c, resp, err := websocket.DefaultDialer.Dial(wsURL(gw.URL, "sendID=alice"), h)
+	if err != nil {
+		t.Fatalf("dial: %v status=%v", err, resp)
+	}
+	defer c.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fake.wsHitCount() > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fake.wsHitCount() == 0 {
+		t.Fatal("expected upstream WS")
+	}
+
+	msg := encodeProtobufString(1, "eve")
+	msg = append(msg, encodeProtobufString(2, "bob")...)
+	msg = append(msg, encodeProtobufString(4, "cid-ws-1")...)
+	frame, _ := json.Marshal(map[string]any{
+		"reqIdentifier": wsSendMsgReqID,
+		"sendID":        "eve",
+		"operationID":   "op-ws",
+		"msgIncr":       "1",
+		"data":          base64.StdEncoding.EncodeToString(msg),
+	})
+	if err := c.WriteMessage(websocket.TextMessage, frame); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	var uplink [][]byte
+	for time.Now().Before(deadline) {
+		uplink = fake.uplinkSnapshot()
+		if len(uplink) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(uplink) == 0 {
+		t.Fatal("expected uplink frame at OpenIM WS")
+	}
+	var got map[string]any
+	if err := json.Unmarshal(uplink[0], &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["sendID"] != "alice" {
+		t.Fatalf("upstream envelope sendID=%v want alice", got["sendID"])
+	}
+	raw, err := decodeWSDataField(got["data"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendID, recvID, clientMsgID := readMsgDataStrings(t, raw)
+	if sendID != "alice" {
+		t.Fatalf("upstream MsgData sendID=%q", sendID)
+	}
+	if recvID != "bob" || clientMsgID != "cid-ws-1" {
+		t.Fatalf("recvID=%q clientMsgID=%q", recvID, clientMsgID)
 	}
 }

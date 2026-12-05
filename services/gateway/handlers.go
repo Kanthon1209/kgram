@@ -35,6 +35,8 @@ type peerReadRequest struct {
 	ConversationID string `json:"conversationID"`
 }
 
+// handleSendText is a server/admin-style text send via OpenIM /msg/send_msg.
+// Official clients must send over WSS /v1/ws (reqIdentifier=1003) instead.
 func (s *server) handleSendText(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, 405, "method not allowed")
