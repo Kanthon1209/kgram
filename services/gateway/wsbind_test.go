@@ -99,3 +99,28 @@ func readMsgDataStrings(t *testing.T, msg []byte) (sendID, recvID, clientMsgID s
 	}
 	return
 }
+
+func TestRewriteClientWSUplinkStripsToken(t *testing.T) {
+	frame := map[string]any{
+		"reqIdentifier": 1001,
+		"sendID":        "eve",
+		"token":         "stolen",
+		"operationID":   "op",
+		"msgIncr":       "1",
+	}
+	raw, _ := json.Marshal(frame)
+	out, err := rewriteClientWSUplink(raw, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["sendID"] != "alice" {
+		t.Fatalf("sendID=%v", got["sendID"])
+	}
+	if _, ok := got["token"]; ok {
+		t.Fatal("token must be stripped from uplink")
+	}
+}

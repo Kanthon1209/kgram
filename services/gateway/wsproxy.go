@@ -157,12 +157,15 @@ func proxyWSBound(src, dst *websocket.Conn, userID string, done chan struct{}) {
 		if typ == websocket.TextMessage || typ == websocket.BinaryMessage {
 			rewritten, err := rewriteClientWSUplink(data, userID)
 			if err != nil {
+				// Do not write an error frame back on src (clientWS): the
+				// downstream proxy goroutine also writes to that conn, and
+				// gorilla/websocket allows only one concurrent writer. Drop
+				// the bad uplink and tear down so the client reconnects.
 				log.Printf("ws uplink bind sendID=%s: %v", userID, err)
-				_ = src.WriteJSON(map[string]any{
-					"errCode": 1001,
-					"errMsg":  "invalid send frame",
-				})
-				continue
+				_ = dst.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid send frame"),
+					time.Now().Add(time.Second))
+				return
 			}
 			data = rewritten
 		}

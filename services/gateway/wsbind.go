@@ -36,6 +36,8 @@ func rewriteClientWSUplink(payload []byte, userID string) ([]byte, error) {
 	}
 
 	m["sendID"] = userID
+	// Connection already authenticated; do not forward a client-supplied token.
+	delete(m, "token")
 
 	reqID := jsonNumberInt(m["reqIdentifier"])
 	if reqID == wsSendMsgReqID {
